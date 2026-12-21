@@ -2,6 +2,7 @@ import math
 from krea2_i2i import configure_i2i, comfy_input_directory
 from krea2_identity_edit import build_identity_edit
 from krea2_regional_workflow import prepare_regions, configure_regional
+from krea2_inpaint import prepare_inpaint, configure_inpaint, composite_inpaint
 import runpod
 from runpod.serverless.utils import rp_upload
 import os
@@ -66,6 +67,8 @@ def mask_job_input_for_log(job_input):
 
     if 'regional' in masked:
         masked['regional'] = '[REDACTED]'
+    if 'inpaint' in masked:
+        masked['inpaint'] = '[REDACTED]'
 
     if 'lora' in masked:
         masked['lora'] = '[REDACTED]'
@@ -410,6 +413,10 @@ def decrypt_secure_input(job_input):
     if 'regional' in payload:
         job_input['regional'] = payload['regional']
         job_input['__regional_authenticated'] = True
+
+    if 'inpaint' in payload:
+        job_input['inpaint'] = payload['inpaint']
+        job_input['__inpaint_authenticated'] = True
 
     if 'identity_edit' in payload:
         job_input['identity_edit'] = payload['identity_edit']
@@ -1094,6 +1101,7 @@ def handler(job):
     job_input = job.get("input", {})
     # Never trust a caller-provided marker; only decryption can set it.
     job_input.pop('__regional_authenticated', None)
+    job_input.pop('__inpaint_authenticated', None)
     job_input = decrypt_secure_input(job_input)
 
     logger.info(f"Received job input (masked): {mask_job_input_for_log(job_input)}")
@@ -1114,11 +1122,16 @@ def handler(job):
             is_openpose_extract = any(value in ('openpose_extract', 'pose_extract', 'extract_openpose', 'extract_pose') for value in task_mode_values)
             is_regional = 'regional' in task_mode_values or 'regional' in job_input
             is_identity_edit = 'identity_edit' in task_mode_values
-            is_i2i = any(value in ('i2i', 'image_to_image', 'image-to-image', 'img2img') for value in task_mode_values)
+            is_inpaint = 'inpaint' in job_input or any(value in ('inpaint', 'masked_image_edit') for value in task_mode_values)
+            is_i2i = is_inpaint or any(value in ('i2i', 'image_to_image', 'image-to-image', 'img2img') for value in task_mode_values)
             if is_identity_edit and (is_i2i or is_openpose_extract):
                 raise ValueError('Conflicting Krea2 task modes')
-            if is_regional and (is_identity_edit or is_i2i or is_openpose_extract):
-                raise ValueError('Regional mode supports text-to-image only')
+            if is_regional and (is_identity_edit or is_openpose_extract):
+                raise ValueError('Regional mode does not support Identity Edit or OpenPose')
+            if is_inpaint and (not transport_request or job_input.get('return_url')):
+                raise ValueError('Inpainting requires encrypted result transport')
+            if not is_inpaint and get_secure_media_input(job_input, ['edit_mask']):
+                raise ValueError('An edit mask requires explicit inpainting settings')
             secure_image_roles = ['init_image', 'source_image', 'image'] if (is_i2i or is_identity_edit) else ['condition_image', 'source_image', 'image']
             secure_condition_image = get_secure_media_input(job_input, secure_image_roles)
 
@@ -1203,7 +1216,15 @@ def handler(job):
             if is_openpose_extract or (condition_image_path and not is_i2i and not is_identity_edit):
                 raise ValueError("Krea2 supports text or i2i, not ControlNet/OpenPose. Use explicit mode=i2i for an init image.")
 
+            edit_mask_path = None
+            if is_inpaint:
+                edit_mask_path = prepare_inpaint(job_input, task_dir, condition_image_path,
+                                                 job_input.get('width', 1024), job_input.get('height', 1024),
+                                                 decrypt_media_input_to_file)
+
             if is_mock_secure_flow_enabled():
+                if is_inpaint:
+                    raise ValueError('Inpainting cannot use the mock generation shortcut')
                 logger.info('Mock secure flow is enabled, skipping ComfyUI execution and returning synthetic transport result')
                 return build_mock_secure_response(job, job_input, transport_request, task_id)
 
@@ -1294,6 +1315,8 @@ def handler(job):
                 )
                 if has_lora:
                     prompt = apply_dynamic_loras_to_krea2_workflow(prompt, lora_list)
+                if edit_mask_path:
+                    prompt = configure_inpaint(prompt, edit_mask_path)
                 logger.info(f"Krea2 I2I workflow configured with {len(lora_list)} LoRA node(s)")
             elif condition_image_path:
                 # z_image_control.json 워크플로우 설정
@@ -1372,8 +1395,8 @@ def handler(job):
                     time.sleep(1)
     
             if is_regional:
-                if condition_image_path:
-                    raise ValueError('Regional mode does not accept a reference image')
+                if negative_prompt:
+                    raise ValueError('Regional generation requires no negative prompt')
                 regions = prepare_regions(job_input, task_dir, width, height,
                                           decrypt_media_input_to_file, stage_lora_entries)
                 prompt = configure_regional(prompt, regions)
@@ -1402,6 +1425,8 @@ def handler(job):
             for node_id in images:
                 if images[node_id]:
                     image_data = images[node_id][0]
+                    if edit_mask_path:
+                        image_data = base64.b64encode(composite_inpaint(base64.b64decode(image_data), condition_image_path, edit_mask_path)).decode('ascii')
 
                     if transport_request:
                         try:

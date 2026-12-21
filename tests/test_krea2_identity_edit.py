@@ -58,7 +58,7 @@ class IdentityEditTest(unittest.TestCase):
     def test_secure_identity_mode_selects_the_init_image_role(self):
         tree = ast.parse((ROOT/"handler.py").read_text())
         wanted = {"task_mode_values", "task_mode", "is_openpose_extract", "is_identity_edit",
-                  "is_i2i", "secure_image_roles", "secure_condition_image"}
+                  "is_inpaint", "is_i2i", "secure_image_roles", "secure_condition_image"}
         assignments = [node for node in ast.walk(tree)
                        if isinstance(node, ast.Assign) and len(node.targets) == 1
                        and isinstance(node.targets[0], ast.Name)
